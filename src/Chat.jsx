@@ -1,11 +1,14 @@
-
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 
 import {
   Send,
   MessageCircle,
   ArrowLeft,
-  Trash2
+  Trash2,
+  SmilePlus,
+  Smile,
+  Heart,
+  X
 } from "lucide-react";
 
 import {
@@ -24,6 +27,131 @@ import { db } from "./firebase";
 import { getUserName } from "./userProfiles";
 import "./Chat.css";
 
+const REACTION_EMOJIS = ["❤️", "👍🏻", "😂", "😮", "🔥", "👏🏻", "🙏🏻"];
+
+const COMPOSER_EMOJIS = [
+  "❤️",
+  "👍🏻",
+  "😂",
+  "😊",
+  "🔥",
+  "👏🏻",
+  "🙏🏻",
+  "🎉",
+  "💯",
+  "✅",
+  "📚",
+  "✍️",
+  "💡",
+  "🤔",
+  "🙌🏻",
+  "✨"
+];
+
+const SWIPE_TRIGGER_OFFSET = 40;
+const SWIPE_MAX_OFFSET = 76;
+
+function sanitizeMetaToken(value, maxLen = 120) {
+  return String(value || "")
+    .replace(/[\r\n|⟦⟧]+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+function parseSingleMessage(raw) {
+  let remaining = typeof raw.text === "string" ? raw.text : "";
+  let replyTo = null;
+
+  const replyMatch = remaining.match(
+    /^⟦REPLY\|([^|⟦⟧]*)\|([^|⟦⟧]*)\|([^⟦⟧]*)⟧\n?/u
+  );
+
+  if (replyMatch) {
+    replyTo = {
+      id: replyMatch[1],
+      senderName: replyMatch[2] || "Member",
+      snippet: replyMatch[3] || ""
+    };
+    remaining = remaining.slice(replyMatch[0].length);
+  }
+
+  // Strip any legacy forward header cleanly if present
+  const fwdMatch = remaining.match(/^⟦FWD\|([^|⟦⟧]*)\|([^|⟦⟧]*)⟧\n?/u);
+  if (fwdMatch) {
+    remaining = remaining.slice(fwdMatch[0].length);
+  }
+
+  return {
+    ...raw,
+    cleanText: remaining,
+    replyTo
+  };
+}
+
+function processMessagesAndReactions(rawMessages) {
+  const userReactionsByMsg = new Map();
+  const parsedRegularMessages = [];
+
+  for (const raw of rawMessages) {
+    const rawText = typeof raw.text === "string" ? raw.text : "";
+    const reactMatch = rawText.match(
+      /^⟦(REACT|UNREACT)\|([^|⟦⟧]+)\|([^|⟦⟧]+)⟧$/u
+    );
+
+    if (reactMatch) {
+      const [, action, targetId, emoji] = reactMatch;
+      const uid = raw.senderUid;
+
+      if (!uid || !targetId) continue;
+
+      if (!userReactionsByMsg.has(targetId)) {
+        userReactionsByMsg.set(targetId, new Map());
+      }
+
+      const msgMap = userReactionsByMsg.get(targetId);
+
+      if (action === "REACT") {
+        msgMap.set(uid, {
+          emoji,
+          senderName: raw.senderName || "Member"
+        });
+      } else if (action === "UNREACT") {
+        const current = msgMap.get(uid);
+        if (!current || current.emoji === emoji) {
+          msgMap.delete(uid);
+        }
+      }
+
+      continue;
+    }
+
+    parsedRegularMessages.push(parseSingleMessage(raw));
+  }
+
+  const reactionsSummary = {};
+
+  for (const [targetId, msgMap] of userReactionsByMsg.entries()) {
+    const byEmoji = new Map();
+
+    for (const [uid, { emoji, senderName }] of msgMap.entries()) {
+      if (!byEmoji.has(emoji)) {
+        byEmoji.set(emoji, []);
+      }
+      byEmoji.get(emoji).push({ uid, name: senderName });
+    }
+
+    reactionsSummary[targetId] = Array.from(byEmoji.entries()).map(
+      ([emoji, users]) => ({
+        emoji,
+        count: users.length,
+        users
+      })
+    );
+  }
+
+  return { parsedRegularMessages, reactionsSummary };
+}
+
 function Chat({ user, onBack }) {
   const [message, setMessage] = useState("");
   const [messages, setMessages] = useState([]);
@@ -34,9 +162,51 @@ function Chat({ user, onBack }) {
   const [clearingAll, setClearingAll] = useState(false);
   const [error, setError] = useState("");
 
+  // Reply, Swipe & Emoji States
+  const [replyingTo, setReplyingTo] = useState(null);
+  const [activeReactionMsgId, setActiveReactionMsgId] = useState(null);
+  const [showComposerEmojis, setShowComposerEmojis] = useState(false);
+  const [highlightedMsgId, setHighlightedMsgId] = useState(null);
+  const [swipeState, setSwipeState] = useState({
+    msgId: null,
+    offset: 0,
+    ready: false
+  });
+
   const bottomRef = useRef(null);
+  const textareaRef = useRef(null);
+  const justSwipedRef = useRef(false);
+  const swipeRef = useRef({
+    msgId: null,
+    msg: null,
+    pointerId: null,
+    startX: 0,
+    startY: 0,
+    lockedAxis: null,
+    offset: 0,
+    captured: false
+  });
 
   const userName = getUserName(user?.email);
+
+  // Close popovers when clicking outside
+  useEffect(() => {
+    function handleOutsideClick(event) {
+      if (
+        !event.target.closest(".reaction-picker-wrapper") &&
+        !event.target.closest(".reaction-picker-popover")
+      ) {
+        setActiveReactionMsgId(null);
+      }
+
+      if (!event.target.closest(".composer-emoji-wrapper")) {
+        setShowComposerEmojis(false);
+      }
+    }
+
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, []);
 
   // Listen for all group messages
   useEffect(() => {
@@ -50,9 +220,9 @@ function Chat({ user, onBack }) {
     const unsubscribe = onSnapshot(
       messagesQuery,
       (snapshot) => {
-        const messageList = snapshot.docs.map((doc) => ({
-          id: doc.id,
-          ...doc.data()
+        const messageList = snapshot.docs.map((item) => ({
+          id: item.id,
+          ...item.data()
         }));
 
         setMessages(messageList);
@@ -98,20 +268,45 @@ function Chat({ user, onBack }) {
     return () => unsubscribe();
   }, [user?.uid]);
 
-  // Scroll to the latest visible message
+  const { parsedRegularMessages, reactionsSummary } = useMemo(
+    () => processMessagesAndReactions(messages),
+    [messages]
+  );
+
+  // Show only regular messages not hidden by this user
+  const visibleMessages = useMemo(
+    () =>
+      parsedRegularMessages.filter(
+        (msg) => !hiddenMessageIds.has(msg.id)
+      ),
+    [parsedRegularMessages, hiddenMessageIds]
+  );
+
+  // Scroll to the latest visible message when message count changes
   useEffect(() => {
     bottomRef.current?.scrollIntoView({
       behavior: "smooth"
     });
-  }, [messages, hiddenMessageIds]);
+  }, [visibleMessages.length]);
 
-  // Send a message
+  // Send a message (supports Reply)
   async function handleSend(e) {
     e.preventDefault();
 
     const messageText = message.trim();
 
     if (!messageText || !user?.uid || sending) return;
+
+    let finalPayloadText = messageText;
+
+    if (replyingTo) {
+      const safeId = sanitizeMetaToken(replyingTo.id, 60);
+      const safeSender = sanitizeMetaToken(replyingTo.senderName, 40);
+      const safeSnippet = sanitizeMetaToken(replyingTo.text, 110);
+      const header = `⟦REPLY|${safeId}|${safeSender}|${safeSnippet}⟧\n`;
+      const maxBodyLength = Math.max(1, 2000 - header.length);
+      finalPayloadText = `${header}${messageText.slice(0, maxBodyLength)}`;
+    }
 
     try {
       setSending(true);
@@ -120,17 +315,198 @@ function Chat({ user, onBack }) {
       await addDoc(collection(db, "chatMessages"), {
         senderUid: user.uid,
         senderName: userName,
-        text: messageText,
+        text: finalPayloadText,
         createdAt: serverTimestamp()
       });
 
       setMessage("");
+      setReplyingTo(null);
+      setShowComposerEmojis(false);
     } catch (err) {
       console.error("Message sending error:", err);
       setError("Message could not be sent. Please try again.");
     } finally {
       setSending(false);
     }
+  }
+
+  // Start replying to a message
+  function handleStartReply(msg) {
+    const targetSender =
+      msg.senderUid === user?.uid
+        ? userName
+        : msg.senderName || "Unknown User";
+
+    setReplyingTo({
+      id: msg.id,
+      senderName: targetSender,
+      text: msg.cleanText
+    });
+
+    setTimeout(() => {
+      textareaRef.current?.focus();
+    }, 30);
+  }
+
+  // Right-swipe gesture handlers (works for both touch swipe & mouse drag)
+  function handleBubblePointerDown(e, msg) {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+
+    if (e.target.closest("button, a, .reaction-picker-popover")) {
+      return;
+    }
+
+    swipeRef.current = {
+      msgId: msg.id,
+      msg,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lockedAxis: null,
+      offset: 0,
+      captured: false
+    };
+  }
+
+  function handleBubblePointerMove(e) {
+    const s = swipeRef.current;
+    if (!s.msgId || s.pointerId !== e.pointerId) return;
+
+    const dx = e.clientX - s.startX;
+    const dy = e.clientY - s.startY;
+
+    if (!s.lockedAxis) {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+
+      // Cancel swipe on vertical scroll or left swipe
+      if (Math.abs(dy) > Math.abs(dx) || dx <= 0) {
+        s.msgId = null;
+        return;
+      }
+
+      s.lockedAxis = "x";
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+        s.captured = true;
+      } catch {
+        // Ignore capture errors
+      }
+    }
+
+    if (s.lockedAxis === "x") {
+      e.preventDefault();
+      const rawRight = Math.max(0, dx - 8);
+      const dampedOffset = Math.min(SWIPE_MAX_OFFSET, rawRight * 0.72);
+      s.offset = dampedOffset;
+
+      setSwipeState({
+        msgId: s.msgId,
+        offset: dampedOffset,
+        ready: dampedOffset >= SWIPE_TRIGGER_OFFSET
+      });
+    }
+  }
+
+  function handleBubblePointerEnd(e) {
+    const s = swipeRef.current;
+    if (!s.msgId || s.pointerId !== e.pointerId) return;
+
+    if (s.captured) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore release errors
+      }
+    }
+
+    const shouldReply =
+      s.lockedAxis === "x" && s.offset >= SWIPE_TRIGGER_OFFSET;
+    const swipedMsg = s.msg;
+
+    if (s.lockedAxis === "x") {
+      justSwipedRef.current = true;
+      setTimeout(() => {
+        justSwipedRef.current = false;
+      }, 120);
+    }
+
+    swipeRef.current = {
+      msgId: null,
+      msg: null,
+      pointerId: null,
+      startX: 0,
+      startY: 0,
+      lockedAxis: null,
+      offset: 0,
+      captured: false
+    };
+
+    setSwipeState({
+      msgId: null,
+      offset: 0,
+      ready: false
+    });
+
+    if (shouldReply && swipedMsg) {
+      handleStartReply(swipedMsg);
+    }
+  }
+
+  // Scroll to original replied message
+  function scrollToMessage(targetId) {
+    if (!targetId || justSwipedRef.current) return;
+
+    const element = document.getElementById(`chat-msg-${targetId}`);
+    if (!element) return;
+
+    element.scrollIntoView({
+      behavior: "smooth",
+      block: "center"
+    });
+
+    setHighlightedMsgId(targetId);
+    setTimeout(() => {
+      setHighlightedMsgId((prev) => (prev === targetId ? null : prev));
+    }, 1600);
+  }
+
+  // Toggle emoji reaction (❤️, 👍🏻, etc.) on a message
+  async function handleToggleReaction(targetMsgId, emoji) {
+    if (!user?.uid || !targetMsgId || !emoji) return;
+
+    const msgReactions = reactionsSummary[targetMsgId] || [];
+    const existingGroup = msgReactions.find((r) => r.emoji === emoji);
+    const alreadyReactedWithSame = existingGroup?.users.some(
+      (u) => u.uid === user.uid
+    );
+
+    const action = alreadyReactedWithSame ? "UNREACT" : "REACT";
+    const reactionText = `⟦${action}|${sanitizeMetaToken(
+      targetMsgId,
+      60
+    )}|${emoji}⟧`;
+
+    setActiveReactionMsgId(null);
+
+    try {
+      setError("");
+
+      await addDoc(collection(db, "chatMessages"), {
+        senderUid: user.uid,
+        senderName: userName,
+        text: reactionText,
+        createdAt: serverTimestamp()
+      });
+    } catch (err) {
+      console.error("Reaction error:", err);
+      setError("Could not update reaction. Please try again.");
+    }
+  }
+
+  // Insert emoji into message composer
+  function handleInsertComposerEmoji(emoji) {
+    setMessage((prev) => `${prev}${emoji}`.slice(0, 2000));
+    textareaRef.current?.focus();
   }
 
   // Hide one message only for the current user
@@ -164,7 +540,7 @@ function Chat({ user, onBack }) {
   async function handleClearAllChat() {
     if (!user?.uid || clearingAll || deletingId) return;
 
-    const messagesToHide = messages.filter(
+    const messagesToHide = parsedRegularMessages.filter(
       (msg) => !hiddenMessageIds.has(msg.id)
     );
 
@@ -227,7 +603,7 @@ function Chat({ user, onBack }) {
       .join("");
   }
 
-  // Format message time
+  // Format message time (12-hour AM/PM)
   function formatTime(timestamp) {
     if (!timestamp?.toDate) return "Sending...";
 
@@ -265,11 +641,6 @@ function Chat({ user, onBack }) {
       year: "numeric"
     });
   }
-
-  // Show only messages not hidden by this user
-  const visibleMessages = messages.filter(
-    (msg) => !hiddenMessageIds.has(msg.id)
-  );
 
   return (
     <div className="chat-page">
@@ -334,13 +705,13 @@ function Chat({ user, onBack }) {
               </div>
 
               <h2>
-                {messages.length === 0
+                {parsedRegularMessages.length === 0
                   ? "Start a conversation"
                   : "No visible messages"}
               </h2>
 
               <p>
-                {messages.length === 0
+                {parsedRegularMessages.length === 0
                   ? "Your study group is waiting. Send the first message!"
                   : "Send a new message to continue your conversation."}
               </p>
@@ -353,7 +724,6 @@ function Chat({ user, onBack }) {
 
               {visibleMessages.map((msg, index) => {
                 const isOwnMessage = msg.senderUid === user?.uid;
-
                 const previousMessage = visibleMessages[index - 1];
 
                 const showDate =
@@ -362,9 +732,18 @@ function Chat({ user, onBack }) {
                     formatDate(msg.createdAt);
 
                 const senderName = msg.senderName || "Unknown User";
+                const msgReactions = reactionsSummary[msg.id] || [];
+                const userLikedHeart = msgReactions.some(
+                  (r) =>
+                    r.emoji === "❤️" &&
+                    r.users.some((u) => u.uid === user?.uid)
+                );
+
+                const isSwipingThis =
+                  swipeState.msgId === msg.id && swipeState.offset > 0;
 
                 return (
-                  <div key={msg.id}>
+                  <div key={msg.id} id={`chat-msg-${msg.id}`}>
 
                     {showDate && (
                       <div className="chat-date-divider">
@@ -384,34 +763,218 @@ function Chat({ user, onBack }) {
                         </div>
                       )}
 
-                      <div className="message-bubble">
+                      <div className="message-bubble-column">
 
-                        <div className="message-top-line">
+                        <div className="swipe-reply-container">
 
-                          <span className="message-sender">
-                            {isOwnMessage ? "You" : senderName}
-                          </span>
+                          {/* Visual Indicator While Swiping Right to Reply */}
+                          {isSwipingThis && (
+                            <div
+                              className={`swipe-reply-indicator ${
+                                swipeState.ready ? "ready" : ""
+                              }`}
+                              style={{
+                                opacity: Math.min(
+                                  1,
+                                  swipeState.offset / SWIPE_TRIGGER_OFFSET
+                                )
+                              }}
+                            >
+                              Reply
+                            </div>
+                          )}
 
-                          <button
-                            type="button"
-                            className="delete-message-button"
-                            onClick={() => handleDeleteForMe(msg.id)}
-                            disabled={
-                              deletingId === msg.id || clearingAll
+                          <div
+                            className={`message-bubble ${
+                              highlightedMsgId === msg.id
+                                ? "highlighted-bubble"
+                                : ""
+                            }`}
+                            onPointerDown={(e) =>
+                              handleBubblePointerDown(e, msg)
                             }
-                            title="Delete only for me"
-                            aria-label="Delete message only for me"
+                            onPointerMove={handleBubblePointerMove}
+                            onPointerUp={handleBubblePointerEnd}
+                            onPointerCancel={handleBubblePointerEnd}
+                            style={
+                              isSwipingThis
+                                ? {
+                                    transform: `translateX(${swipeState.offset}px)`,
+                                    transition: "none",
+                                    userSelect: "none"
+                                  }
+                                : undefined
+                            }
+                            title="Swipe right to reply"
                           >
-                            <Trash2 size={15} />
-                          </button>
+
+                            {/* Emoji Reaction Picker Popover */}
+                            {activeReactionMsgId === msg.id && (
+                              <div className="reaction-picker-popover">
+                                {REACTION_EMOJIS.map((emoji) => {
+                                  const isSelected = msgReactions.some(
+                                    (r) =>
+                                      r.emoji === emoji &&
+                                      r.users.some((u) => u.uid === user?.uid)
+                                  );
+
+                                  return (
+                                    <button
+                                      key={emoji}
+                                      type="button"
+                                      className={`reaction-emoji-option ${
+                                        isSelected ? "selected" : ""
+                                      }`}
+                                      onClick={() =>
+                                        handleToggleReaction(msg.id, emoji)
+                                      }
+                                      title={`React with ${emoji}`}
+                                    >
+                                      {emoji}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+
+                            <div className="message-top-line">
+
+                              <span className="message-sender">
+                                {isOwnMessage ? "You" : senderName}
+                              </span>
+
+                              <div className="message-action-buttons">
+
+                                <button
+                                  type="button"
+                                  className={`msg-action-btn ${
+                                    userLikedHeart ? "liked" : ""
+                                  }`}
+                                  onClick={() =>
+                                    handleToggleReaction(msg.id, "❤️")
+                                  }
+                                  title="Like message (❤️)"
+                                  aria-label="Like message"
+                                >
+                                  <Heart
+                                    size={14}
+                                    fill={
+                                      userLikedHeart ? "currentColor" : "none"
+                                    }
+                                  />
+                                </button>
+
+                                <div className="reaction-picker-wrapper">
+                                  <button
+                                    type="button"
+                                    className="msg-action-btn"
+                                    onClick={() =>
+                                      setActiveReactionMsgId((prev) =>
+                                        prev === msg.id ? null : msg.id
+                                      )
+                                    }
+                                    title="More emoji reactions"
+                                    aria-label="Emoji reactions"
+                                  >
+                                    <SmilePlus size={14} />
+                                  </button>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  className="delete-message-button"
+                                  onClick={() => handleDeleteForMe(msg.id)}
+                                  disabled={
+                                    deletingId === msg.id || clearingAll
+                                  }
+                                  title="Delete only for me"
+                                  aria-label="Delete message only for me"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+
+                              </div>
+
+                            </div>
+
+                            {/* Quoted Reply Box */}
+                            {msg.replyTo && (
+                              <div
+                                className="quoted-reply-box"
+                                onClick={() =>
+                                  scrollToMessage(msg.replyTo.id)
+                                }
+                                role="button"
+                                tabIndex={0}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" || e.key === " ") {
+                                    scrollToMessage(msg.replyTo.id);
+                                  }
+                                }}
+                                title="Click to view original message"
+                              >
+                                <span className="quoted-reply-sender">
+                                  {msg.replyTo.senderName}
+                                </span>
+                                <p className="quoted-reply-snippet">
+                                  {msg.replyTo.snippet}
+                                </p>
+                              </div>
+                            )}
+
+                            <p className="message-text">{msg.cleanText}</p>
+
+                            <span className="message-time">
+                              {formatTime(msg.createdAt)}
+                            </span>
+
+                          </div>
 
                         </div>
 
-                        <p className="message-text">{msg.text}</p>
+                        {/* Emoji Reaction Pills Below Bubble */}
+                        {msgReactions.length > 0 && (
+                          <div
+                            className={`message-reactions-bar ${
+                              isOwnMessage ? "own" : "other"
+                            }`}
+                          >
+                            {msgReactions.map((reaction) => {
+                              const reactedByMe = reaction.users.some(
+                                (u) => u.uid === user?.uid
+                              );
+                              const reactedNames = reaction.users
+                                .map((u) =>
+                                  u.uid === user?.uid ? "You" : u.name
+                                )
+                                .join(", ");
 
-                        <span className="message-time">
-                          {formatTime(msg.createdAt)}
-                        </span>
+                              return (
+                                <button
+                                  key={reaction.emoji}
+                                  type="button"
+                                  className={`reaction-pill ${
+                                    reactedByMe ? "active-reaction" : ""
+                                  }`}
+                                  onClick={() =>
+                                    handleToggleReaction(
+                                      msg.id,
+                                      reaction.emoji
+                                    )
+                                  }
+                                  title={reactedNames}
+                                >
+                                  <span className="reaction-pill-emoji">
+                                    {reaction.emoji}
+                                  </span>
+                                  <span className="reaction-pill-count">
+                                    {reaction.count}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
 
                       </div>
 
@@ -437,6 +1000,29 @@ function Chat({ user, onBack }) {
           <p className="chat-error">{error}</p>
         )}
 
+        {/* Active Reply Banner */}
+        {replyingTo && (
+          <div className="reply-composer-banner">
+            <div className="reply-composer-info">
+              <div className="reply-composer-title">
+                <span>Replying to {replyingTo.senderName}</span>
+              </div>
+              <p className="reply-composer-snippet">
+                {replyingTo.text}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              className="reply-composer-close"
+              onClick={() => setReplyingTo(null)}
+              aria-label="Cancel reply"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
+
         <form className="chat-input-area" onSubmit={handleSend}>
 
           <div className="composer-avatar">
@@ -444,8 +1030,13 @@ function Chat({ user, onBack }) {
           </div>
 
           <textarea
+            ref={textareaRef}
             className="chat-message-input"
-            placeholder="Write a message to your group..."
+            placeholder={
+              replyingTo
+                ? `Reply to ${replyingTo.senderName}...`
+                : "Write a message to your group..."
+            }
             value={message}
             onChange={(e) => setMessage(e.target.value)}
             maxLength={2000}
@@ -453,8 +1044,36 @@ function Chat({ user, onBack }) {
             aria-label="Write a message"
           />
 
+          <div className="composer-emoji-wrapper">
+            <button
+              type="button"
+              className="composer-emoji-button"
+              onClick={() => setShowComposerEmojis((prev) => !prev)}
+              title="Insert emoji"
+              aria-label="Insert emoji"
+            >
+              <Smile size={20} />
+            </button>
+
+            {showComposerEmojis && (
+              <div className="composer-emoji-popover">
+                {COMPOSER_EMOJIS.map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    className="composer-emoji-item"
+                    onClick={() => handleInsertComposerEmoji(emoji)}
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <button
             type="submit"
+            className="send-message-button"
             disabled={!message.trim() || sending}
             aria-label="Send message"
           >

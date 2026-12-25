@@ -1,5 +1,5 @@
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 
 import {
   collection,
@@ -21,46 +21,13 @@ import {
   BookOpen,
   GraduationCap,
   X,
-  Save,
-  Upload,
-  FileText,
-  CheckCircle,
-  ExternalLink,
-  Download,
-  LoaderCircle
+  Save
 } from "lucide-react";
-
-import { useGoogleLogin } from "@react-oauth/google";
 
 import { db } from "./firebase";
 import { getUserName } from "./userProfiles";
 
 import "./ExamMarks.css";
-
-const DRIVE_FOLDER_ID = import.meta.env.VITE_GOOGLE_DRIVE_FOLDER_ID;
-
-function getStoredDriveToken() {
-  const token = sessionStorage.getItem("exam_marks_gdrive_token");
-  const expiry = Number(sessionStorage.getItem("exam_marks_gdrive_expiry") || 0);
-
-  if (token && expiry > Date.now()) {
-    return token;
-  }
-
-  sessionStorage.removeItem("exam_marks_gdrive_token");
-  sessionStorage.removeItem("exam_marks_gdrive_expiry");
-  return "";
-}
-
-function storeDriveToken(token, expiresInSeconds) {
-  const expiresInMs = (Number(expiresInSeconds) || 3500) * 1000;
-
-  sessionStorage.setItem("exam_marks_gdrive_token", token);
-  sessionStorage.setItem(
-    "exam_marks_gdrive_expiry",
-    String(Date.now() + expiresInMs - 30000)
-  );
-}
 
 function ExamMarks({ user, onBack }) {
   const [marks, setMarks] = useState([]);
@@ -72,50 +39,11 @@ function ExamMarks({ user, onBack }) {
   const [marksObtained, setMarksObtained] = useState("");
   const [totalMarks, setTotalMarks] = useState("");
 
-  const [selectedPdf, setSelectedPdf] = useState(null);
-  const [existingPdf, setExistingPdf] = useState(null);
-  const [accessToken, setAccessToken] = useState(() => getStoredDriveToken());
-
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState("");
 
-  const fileInputRef = useRef(null);
-  const pendingSavePayloadRef = useRef(null);
-
   const currentUserName = getUserName(user?.email);
-  const googleConnected = Boolean(accessToken);
-
-  const googleLogin = useGoogleLogin({
-    scope: "https://www.googleapis.com/auth/drive",
-
-    onSuccess: async (tokenResponse) => {
-      const token = tokenResponse.access_token;
-
-      storeDriveToken(token, tokenResponse.expires_in);
-      setAccessToken(token);
-
-      if (pendingSavePayloadRef.current) {
-        const payload = pendingSavePayloadRef.current;
-        pendingSavePayloadRef.current = null;
-        await saveMarksRecord(payload, token);
-      } else {
-        setMessage("Google Drive connected! You can now save marks with PDF.");
-      }
-    },
-
-    onError: () => {
-      pendingSavePayloadRef.current = null;
-      setSaving(false);
-      setMessage("Google Drive connection failed. Please try again.");
-    },
-
-    onNonOAuthError: () => {
-      pendingSavePayloadRef.current = null;
-      setSaving(false);
-      setMessage("Google sign-in popup was closed before connecting.");
-    }
-  });
 
   // Load everyone's marks from Firebase
   useEffect(() => {
@@ -150,159 +78,8 @@ function ExamMarks({ user, onBack }) {
     setExamName("");
     setMarksObtained("");
     setTotalMarks("");
-    setSelectedPdf(null);
-    setExistingPdf(null);
     setEditingId(null);
     setShowForm(false);
-    pendingSavePayloadRef.current = null;
-
-    if (fileInputRef.current) {
-      fileInputRef.current.value = "";
-    }
-  }
-
-  // Select PDF file
-  function handlePdfSelect(event) {
-    const file = event.target.files?.[0];
-    if (!file) return;
-
-    const isPdf =
-      file.type === "application/pdf" ||
-      file.name.toLowerCase().endsWith(".pdf");
-
-    if (!isPdf) {
-      setMessage("Only PDF files are allowed.");
-      event.target.value = "";
-      return;
-    }
-
-    setSelectedPdf(file);
-    setMessage("");
-  }
-
-  // Clear selected or existing PDF
-  function handleRemovePdf() {
-    if (selectedPdf) {
-      setSelectedPdf(null);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = "";
-      }
-      return;
-    }
-
-    setExistingPdf(null);
-  }
-
-  // Upload PDF to Google Drive
-  async function uploadPdfToDrive(file, token) {
-    const metadata = {
-      name: file.name,
-      mimeType: "application/pdf",
-      ...(DRIVE_FOLDER_ID ? { parents: [DRIVE_FOLDER_ID] } : {})
-    };
-
-    const formData = new FormData();
-
-    formData.append(
-      "metadata",
-      new Blob([JSON.stringify(metadata)], {
-        type: "application/json"
-      })
-    );
-
-    formData.append("file", file);
-
-    const response = await fetch(
-      "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,mimeType,size,webViewLink,createdTime",
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`
-        },
-        body: formData
-      }
-    );
-
-    if (response.status === 401) {
-      sessionStorage.removeItem("exam_marks_gdrive_token");
-      sessionStorage.removeItem("exam_marks_gdrive_expiry");
-      setAccessToken("");
-      throw new Error(
-        "Google Drive session expired. Please click Save Marks again to reconnect."
-      );
-    }
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      throw new Error(
-        data.error?.message || `PDF upload failed for ${file.name}`
-      );
-    }
-
-    return {
-      pdfFileId: data.id,
-      pdfName: data.name || file.name,
-      pdfUrl:
-        data.webViewLink ||
-        `https://drive.google.com/file/d/${data.id}/view`
-    };
-  }
-
-  // Save marks (and upload PDF if selected)
-  async function saveMarksRecord(payload, token) {
-    setSaving(true);
-    setMessage("");
-
-    try {
-      let pdfFields = {
-        pdfFileId: null,
-        pdfName: null,
-        pdfUrl: null
-      };
-
-      if (payload.selectedPdf) {
-        pdfFields = await uploadPdfToDrive(payload.selectedPdf, token);
-      } else if (payload.existingPdf) {
-        pdfFields = {
-          pdfFileId: payload.existingPdf.fileId || null,
-          pdfName: payload.existingPdf.name || "Exam PDF",
-          pdfUrl: payload.existingPdf.url
-        };
-      }
-
-      const record = {
-        examName: payload.examName,
-        marksObtained: payload.obtained,
-        totalMarks: payload.total,
-        addedByUid: user.uid,
-        addedByName: currentUserName,
-        ...pdfFields
-      };
-
-      if (payload.editingId) {
-        await updateDoc(doc(db, "examMarks", payload.editingId), record);
-        setMessage("Marks updated successfully!");
-      } else {
-        await addDoc(collection(db, "examMarks"), {
-          ...record,
-          createdAt: serverTimestamp()
-        });
-
-        setMessage(
-          payload.selectedPdf
-            ? "Marks and PDF uploaded successfully!"
-            : "Marks added successfully!"
-        );
-      }
-
-      resetForm();
-    } catch (error) {
-      console.error("Marks saving error:", error);
-      setMessage(error.message || "Unable to save marks.");
-    } finally {
-      setSaving(false);
-    }
   }
 
   // Add or update marks
@@ -330,26 +107,37 @@ function ExamMarks({ user, onBack }) {
       return;
     }
 
-    const payload = {
+    setSaving(true);
+    setMessage("");
+
+    const record = {
       examName: examName.trim(),
-      obtained,
-      total,
-      selectedPdf,
-      existingPdf,
-      editingId
+      marksObtained: obtained,
+      totalMarks: total,
+      addedByUid: user.uid,
+      addedByName: currentUserName
     };
 
-    const activeToken = getStoredDriveToken() || accessToken;
+    try {
+      if (editingId) {
+        await updateDoc(doc(db, "examMarks", editingId), record);
+        setMessage("Marks updated successfully!");
+      } else {
+        await addDoc(collection(db, "examMarks"), {
+          ...record,
+          createdAt: serverTimestamp()
+        });
 
-    if (selectedPdf && !activeToken) {
-      pendingSavePayloadRef.current = payload;
-      setSaving(true);
-      setMessage("Please connect Google Drive in the popup to upload your PDF...");
-      googleLogin();
-      return;
+        setMessage("Marks added successfully!");
+      }
+
+      resetForm();
+    } catch (error) {
+      console.error("Marks saving error:", error);
+      setMessage(error.message || "Unable to save marks.");
+    } finally {
+      setSaving(false);
     }
-
-    await saveMarksRecord(payload, activeToken);
   }
 
   // Edit your own marks
@@ -360,21 +148,6 @@ function ExamMarks({ user, onBack }) {
     setExamName(record.examName);
     setMarksObtained(String(record.marksObtained));
     setTotalMarks(String(record.totalMarks));
-    setSelectedPdf(null);
-
-    if (fileInputRef.current) {
-      fileInputRef.current.value = "";
-    }
-
-    if (record.pdfUrl) {
-      setExistingPdf({
-        fileId: record.pdfFileId || "",
-        name: record.pdfName || "Attached PDF",
-        url: record.pdfUrl
-      });
-    } else {
-      setExistingPdf(null);
-    }
 
     setShowForm(true);
     setMessage("");
@@ -545,90 +318,6 @@ function ExamMarks({ user, onBack }) {
                   />
                 </div>
 
-                <div className="marks-form-group marks-pdf-group">
-                  <div className="marks-pdf-label-row">
-                    <label>Upload PDF (Optional)</label>
-
-                    <button
-                      type="button"
-                      className={`marks-drive-button ${
-                        googleConnected ? "connected" : ""
-                      }`}
-                      onClick={() => {
-                        if (!googleConnected) {
-                          pendingSavePayloadRef.current = null;
-                          googleLogin();
-                        }
-                      }}
-                    >
-                      {googleConnected ? (
-                        <>
-                          <CheckCircle size={14} />
-                          Google Drive Connected
-                        </>
-                      ) : (
-                        "Connect Google Drive"
-                      )}
-                    </button>
-                  </div>
-
-                  <label className="marks-pdf-upload-box">
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      accept=".pdf,application/pdf"
-                      onChange={handlePdfSelect}
-                    />
-
-                    <Upload size={24} />
-
-                    <span className="marks-pdf-upload-title">
-                      {selectedPdf || existingPdf
-                        ? "Choose Another PDF"
-                        : "Select Exam / Result PDF"}
-                    </span>
-
-                    <span className="marks-pdf-upload-hint">
-                      PDF format only
-                    </span>
-                  </label>
-
-                  {(selectedPdf || existingPdf) && (
-                    <div className="marks-selected-pdf">
-                      <FileText size={19} />
-
-                      <div className="marks-selected-pdf-info">
-                        <span className="marks-selected-pdf-name">
-                          {selectedPdf ? selectedPdf.name : existingPdf.name}
-                        </span>
-
-                        <span className="marks-selected-pdf-meta">
-                          {selectedPdf ? (
-                            `${(selectedPdf.size / 1024 / 1024).toFixed(2)} MB`
-                          ) : (
-                            <a
-                              href={existingPdf.url}
-                              target="_blank"
-                              rel="noreferrer"
-                            >
-                              View attached PDF
-                            </a>
-                          )}
-                        </span>
-                      </div>
-
-                      <button
-                        type="button"
-                        className="marks-remove-pdf-button"
-                        onClick={handleRemovePdf}
-                        title="Remove PDF"
-                      >
-                        <X size={15} />
-                      </button>
-                    </div>
-                  )}
-                </div>
-
               </div>
 
               <button
@@ -637,10 +326,7 @@ function ExamMarks({ user, onBack }) {
                 disabled={saving}
               >
                 {saving ? (
-                  <>
-                    <LoaderCircle size={18} className="marks-spin" />
-                    {selectedPdf ? "Uploading & Saving..." : "Saving..."}
-                  </>
+                  "Saving..."
                 ) : (
                   <>
                     <Save size={18} />
@@ -683,7 +369,6 @@ function ExamMarks({ user, onBack }) {
                     <th>Exam</th>
                     <th>Marks</th>
                     <th>Percentage</th>
-                    <th>PDF</th>
                     <th>Actions</th>
                   </tr>
                 </thead>
@@ -711,40 +396,6 @@ function ExamMarks({ user, onBack }) {
                               record.totalMarks
                             )}%
                           </span>
-                        </td>
-
-                        <td>
-                          {record.pdfUrl ? (
-                            <div className="marks-pdf-cell">
-                              <a
-                                href={record.pdfUrl}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="marks-pdf-link"
-                                title={record.pdfName || "View PDF"}
-                              >
-                                <FileText size={15} />
-                                <span>{record.pdfName || "View PDF"}</span>
-                                <ExternalLink size={13} />
-                              </a>
-
-                              {record.pdfFileId && (
-                                <a
-                                  href={`https://drive.google.com/uc?export=download&id=${record.pdfFileId}`}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="marks-pdf-download"
-                                  title="Download PDF"
-                                >
-                                  <Download size={15} />
-                                </a>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="marks-readonly">
-                              No PDF
-                            </span>
-                          )}
                         </td>
 
                         <td>
