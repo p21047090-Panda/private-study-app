@@ -231,10 +231,14 @@ function Chat({ user, onBack }) {
   function formatTime(timestamp) {
     if (!timestamp?.toDate) return "Sending...";
 
-    return timestamp.toDate().toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit"
-    });
+    return timestamp
+      .toDate()
+      .toLocaleTimeString("en-US", {
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true
+      })
+      .toUpperCase();
   }
 
   // Format message date
