@@ -439,12 +439,14 @@ function Chat({ user, onBack }) {
             {getInitials(userName)}
           </div>
 
-          <input
-            type="text"
+          <textarea
+            className="chat-message-input"
             placeholder="Write a message to your group..."
             value={message}
             onChange={(e) => setMessage(e.target.value)}
             maxLength={2000}
+            rows={1}
+            aria-label="Write a message"
           />
 
           <button
