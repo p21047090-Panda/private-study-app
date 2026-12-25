@@ -1,0 +1,402 @@
+.exam-marks-page {
+  min-height: 100vh;
+  width: 100%;
+  padding: 30px;
+  box-sizing: border-box;
+  background: #0b1120;
+  color: #f1f5f9;
+  font-family: Bahnschrift, "Segoe UI", Arial, sans-serif;
+}
+
+.exam-marks-header {
+  width: 100%;
+  margin-bottom: 30px;
+}
+
+.exam-marks-back {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  margin-bottom: 25px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 15px;
+  cursor: pointer;
+}
+
+.exam-marks-back:hover {
+  color: #60a5fa;
+}
+
+/* Heading and Icon */
+
+.exam-marks-heading {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+}
+
+.exam-marks-main-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 60px;
+  height: 60px;
+  min-width: 60px;
+  flex-shrink: 0;
+  border-radius: 16px;
+  background: #1e3a5f;
+  color: #60a5fa;
+}
+
+.exam-marks-heading > div:last-child {
+  flex: 0 1 auto;
+  min-width: 0;
+  text-align: left;
+}
+
+.exam-marks-heading h1 {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 700;
+  color: #f1f5f9;
+  text-align: left;
+}
+
+.exam-marks-heading p {
+  margin: 7px 0 0;
+  color: #94a3b8;
+  font-size: 15px;
+  text-align: left;
+}
+
+/* Main Content */
+
+.exam-marks-content {
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 25px;
+}
+
+/* Summary Cards */
+
+.marks-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.marks-summary-card {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 22px;
+  border: 1px solid #26334b;
+  border-radius: 16px;
+  background: #111a2e;
+  color: #60a5fa;
+  box-shadow: 0 4px 15px rgba(0, 0, 0, 0.15);
+}
+
+.marks-summary-card h3 {
+  margin: 0 0 6px;
+  color: #94a3b8;
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.marks-summary-card p {
+  margin: 0;
+  color: #f1f5f9;
+  font-size: 25px;
+  font-weight: 700;
+}
+
+/* Buttons */
+
+.add-marks-button,
+.save-marks-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 13px 20px;
+  border: none;
+  border-radius: 10px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.add-marks-button {
+  align-self: flex-start;
+}
+
+.add-marks-button:hover,
+.save-marks-button:hover {
+  background: #1d4ed8;
+}
+
+/* Form and Marks Section */
+
+.marks-form-card,
+.all-marks-section {
+  width: 100%;
+  padding: 25px;
+  border: 1px solid #26334b;
+  border-radius: 18px;
+  background: #111a2e;
+  box-shadow: 0 4px 15px rgba(0, 0, 0, 0.15);
+  box-sizing: border-box;
+}
+
+.marks-form-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 22px;
+}
+
+.marks-form-heading h2 {
+  margin: 0;
+  font-size: 21px;
+  color: #f1f5f9;
+}
+
+.marks-close-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px;
+  border: none;
+  border-radius: 8px;
+  background: #26334b;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.marks-close-button:hover {
+  background: #334155;
+  color: #f1f5f9;
+}
+
+/* Form Fields */
+
+.marks-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+}
+
+.marks-form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.marks-form-group label {
+  color: #cbd5e1;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.marks-form-group input,
+.marks-form-group select {
+  width: 100%;
+  padding: 13px 14px;
+  border: 1px solid #334155;
+  border-radius: 9px;
+  outline: none;
+  background: #0b1120;
+  color: #f1f5f9;
+  font-size: 14px;
+  box-sizing: border-box;
+}
+
+.marks-form-group input::placeholder {
+  color: #64748b;
+}
+
+.marks-form-group input:focus,
+.marks-form-group select:focus {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.12);
+}
+
+.marks-form-group select option {
+  background: #111a2e;
+  color: #f1f5f9;
+}
+
+.save-marks-button {
+  margin-top: 22px;
+}
+
+.save-marks-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+/* Messages */
+
+.marks-message {
+  margin: 0;
+  padding: 13px 16px;
+  border-radius: 9px;
+  background: #172b49;
+  color: #93c5fd;
+  font-size: 14px;
+}
+
+/* All Marks Heading */
+
+.all-marks-heading {
+  margin-bottom: 22px;
+}
+
+.all-marks-heading h2 {
+  margin: 0;
+  font-size: 22px;
+  color: #f1f5f9;
+}
+
+.all-marks-heading p {
+  margin: 8px 0 0;
+  color: #94a3b8;
+  font-size: 14px;
+}
+
+/* Empty State */
+
+.marks-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 45px 20px;
+  color: #64748b;
+  text-align: center;
+}
+
+.marks-empty h3 {
+  margin: 15px 0 8px;
+  color: #e2e8f0;
+  font-size: 18px;
+}
+
+.marks-empty p {
+  margin: 0;
+  color: #94a3b8;
+  font-size: 14px;
+}
+
+/* Marks Table */
+
+.marks-table-wrapper {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.marks-table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.marks-table th {
+  padding: 15px 13px;
+  background: #1a2740;
+  color: #94a3b8;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.marks-table td {
+  padding: 16px 13px;
+  border-bottom: 1px solid #26334b;
+  color: #cbd5e1;
+  font-size: 14px;
+}
+
+.marks-table tbody tr:hover {
+  background: #17243a;
+}
+
+.marks-percentage {
+  color: #60a5fa;
+  font-weight: 700;
+}
+
+/* Edit and Delete Buttons */
+
+.marks-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.marks-actions button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px;
+  border: none;
+  border-radius: 7px;
+  background: #1e3a5f;
+  color: #60a5fa;
+  cursor: pointer;
+}
+
+.marks-actions button:hover {
+  background: #254b78;
+}
+
+.marks-actions button:last-child {
+  background: #451f2b;
+  color: #f87171;
+}
+
+.marks-actions button:last-child:hover {
+  background: #642b3a;
+}
+
+.marks-readonly {
+  color: #64748b;
+  font-size: 12px;
+}
+
+/* Mobile Responsive */
+
+@media (max-width: 700px) {
+  .exam-marks-page {
+    padding: 20px 15px;
+  }
+
+  .marks-summary {
+    grid-template-columns: 1fr;
+  }
+
+  .marks-form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .marks-form-card,
+  .all-marks-section {
+    padding: 18px;
+  }
+
+  .exam-marks-heading h1 {
+    font-size: 25px;
+  }
+}

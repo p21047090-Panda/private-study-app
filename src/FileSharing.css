@@ -1,0 +1,429 @@
+
+.file-sharing-page {
+  min-height: 100vh;
+  width: 100%;
+  background: #0b1120;
+  color: #f1f5f9;
+  padding: 30px;
+  box-sizing: border-box;
+  font-family: Bahnschrift, "Segoe UI", Arial, sans-serif;
+}
+
+.file-sharing-header {
+  width: 100%;
+  margin: 0 0 30px;
+  text-align: left;
+}
+
+.file-sharing-back {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 15px;
+  cursor: pointer;
+  padding: 0;
+  margin-bottom: 25px;
+}
+
+.file-sharing-back:hover {
+  color: #60a5fa;
+}
+
+.file-sharing-heading {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 12px;
+  text-align: left;
+}
+
+.file-sharing-main-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 60px;
+  height: 60px;
+  min-width: 60px;
+  background: #1e3a5f;
+  color: #60a5fa;
+  border-radius: 16px;
+}
+
+.file-sharing-heading h1 {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 700;
+  color: #f1f5f9;
+  text-align: left;
+}
+
+.file-sharing-heading p {
+  margin: 7px 0 0;
+  color: #94a3b8;
+  font-size: 15px;
+  text-align: left;
+}
+
+.file-sharing-content {
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 25px;
+}
+
+/* Main Cards */
+
+.drive-connect-card,
+.file-upload-card,
+.shared-files-section {
+  background: #111a2e;
+  border: 1px solid #26334b;
+  border-radius: 18px;
+  padding: 25px;
+  box-shadow: 0 4px 15px rgba(0, 0, 0, 0.15);
+  box-sizing: border-box;
+}
+
+.drive-connect-card {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+/* Google Drive */
+
+.drive-connect-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 55px;
+  height: 55px;
+  background: #1e3a5f;
+  color: #60a5fa;
+  border-radius: 14px;
+  flex-shrink: 0;
+}
+
+.drive-connect-info {
+  flex: 1;
+  min-width: 200px;
+}
+
+.drive-connect-info h2 {
+  margin: 0 0 7px;
+  font-size: 20px;
+  color: #f1f5f9;
+}
+
+.drive-connect-info p {
+  margin: 0;
+  color: #94a3b8;
+  font-size: 14px;
+}
+
+.drive-connect-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px 18px;
+  border: none;
+  border-radius: 10px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.drive-connect-button:hover {
+  background: #1d4ed8;
+}
+
+.drive-connect-button.connected {
+  background: #15803d;
+  cursor: default;
+}
+
+/* Upload Section */
+
+.file-upload-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: #60a5fa;
+}
+
+.file-upload-title h2 {
+  color: #f1f5f9;
+  margin: 0;
+  font-size: 22px;
+}
+
+.file-upload-description {
+  margin: 18px 0 40px;
+  color: #94a3b8;
+  font-size: 14px;
+}
+
+.file-upload-area {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-height: 200px;
+  padding: 25px;
+  border: 2px dashed #334155;
+  border-radius: 15px;
+  background: #0b1120;
+  color: #60a5fa;
+  cursor: pointer;
+  text-align: center;
+  box-sizing: border-box;
+}
+
+.file-upload-area:hover {
+  border-color: #3b82f6;
+  background: #14233d;
+}
+
+.file-upload-area input {
+  display: none;
+}
+
+.file-upload-area h3 {
+  margin: 0;
+  color: #f1f5f9;
+  font-size: 18px;
+}
+
+.file-upload-area p {
+  margin: 0;
+  color: #94a3b8;
+  font-size: 14px;
+}
+
+/* Selected Files */
+
+.selected-files {
+  margin-top: 25px;
+}
+
+.selected-files h3 {
+  margin: 0 0 15px;
+  font-size: 17px;
+  color: #f1f5f9;
+}
+
+.selected-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 15px;
+  margin-bottom: 10px;
+  border: 1px solid #26334b;
+  border-radius: 10px;
+  background: #0b1120;
+  color: #60a5fa;
+}
+
+.selected-file span {
+  flex: 1;
+  min-width: 0;
+  color: #f1f5f9;
+  overflow-wrap: anywhere;
+}
+
+.selected-file small {
+  color: #94a3b8;
+  white-space: nowrap;
+}
+
+/* Upload Button */
+
+.file-upload-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding: 14px;
+  margin-top: 25px;
+  border: none;
+  border-radius: 10px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.file-upload-button:hover:not(:disabled) {
+  background: #1d4ed8;
+}
+
+.file-upload-button:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+/* Messages */
+
+.file-sharing-message {
+  margin: 15px 0 0;
+  padding: 12px;
+  border-radius: 9px;
+  background: #172b49;
+  color: #93c5fd;
+  font-size: 14px;
+  text-align: center;
+}
+
+/* Shared Material */
+
+.shared-files-heading h2 {
+  margin: 0;
+  font-size: 22px;
+  color: #f1f5f9;
+}
+
+.shared-files-heading p {
+  margin: 8px 0 0;
+  color: #94a3b8;
+  font-size: 14px;
+}
+
+.shared-files-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 45px 20px;
+  color: #64748b;
+  text-align: center;
+}
+
+.shared-files-empty h3 {
+  margin: 15px 0 8px;
+  color: #e2e8f0;
+  font-size: 18px;
+}
+
+.shared-files-empty p {
+  margin: 0;
+  color: #94a3b8;
+  font-size: 14px;
+}
+
+/* Shared File List */
+
+.shared-files-list {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  margin-top: 20px;
+  gap: 0;
+}
+
+.shared-file-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 12px;
+  padding: 16px 0;
+  border-bottom: 1px solid #26334b;
+  box-sizing: border-box;
+}
+
+.shared-file-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #60a5fa;
+  flex-shrink: 0;
+}
+
+.shared-file-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.shared-file-info h3 {
+  margin: 0;
+  color: #60a5fa;
+  font-size: 15px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.shared-file-info h3:hover {
+  text-decoration: underline;
+}
+
+.shared-file-info h3 a {
+  color: inherit;
+  text-decoration: none;
+}
+
+.shared-file-info p {
+  margin: 5px 0 0;
+  color: #94a3b8;
+  font-size: 13px;
+}
+
+.shared-file-action {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+  text-decoration: none;
+  padding: 8px;
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+
+.shared-file-action:hover {
+  color: #60a5fa;
+  background: #1e3a5f;
+}
+
+/* Mobile Responsive */
+
+@media (max-width: 600px) {
+  .file-sharing-page {
+    padding: 20px 15px;
+  }
+
+  .drive-connect-card {
+    align-items: flex-start;
+  }
+
+  .drive-connect-button {
+    width: 100%;
+  }
+
+  .file-upload-card,
+  .shared-files-section,
+  .drive-connect-card {
+    padding: 20px;
+  }
+
+  .selected-file {
+    flex-wrap: wrap;
+  }
+
+  .file-sharing-heading h1 {
+    font-size: 25px;
+  }
+
+  .shared-file-item {
+    gap: 8px;
+  }
+}
