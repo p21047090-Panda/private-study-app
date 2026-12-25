@@ -463,10 +463,6 @@ function Chat({ user, onBack }) {
 
         </form>
 
-        <p className="composer-note">
-          Private conversation for your study group
-        </p>
-
       </footer>
 
     </div>
