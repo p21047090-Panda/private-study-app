@@ -1,4 +1,10 @@
-import { useState, useEffect, useRef, useMemo } from "react";
+import {
+  useState,
+  useEffect,
+  useRef,
+  useMemo,
+  useCallback
+} from "react";
 
 import {
   Send,
@@ -8,6 +14,8 @@ import {
   SmilePlus,
   Smile,
   Heart,
+  Check,
+  CheckCheck,
   X
 } from "lucide-react";
 
@@ -20,11 +28,16 @@ import {
   serverTimestamp,
   doc,
   setDoc,
+  deleteDoc,
   writeBatch
 } from "firebase/firestore";
 
 import { db } from "./firebase";
 import { getUserName } from "./userProfiles";
+import {
+  subscribeToChatSyncState,
+  writeChatSyncState
+} from "./chatRealtimeSync";
 import "./Chat.css";
 
 const REACTION_EMOJIS = ["❤️", "👍🏻", "😂", "😮", "🔥", "👏🏻", "🙏🏻"];
@@ -50,6 +63,9 @@ const COMPOSER_EMOJIS = [
 
 const SWIPE_TRIGGER_OFFSET = 40;
 const SWIPE_MAX_OFFSET = 76;
+const TYPING_BROADCAST_THROTTLE_MS = 2000;
+const TYPING_IDLE_STOP_MS = 3200;
+const TYPING_STALE_WINDOW_MS = 6000;
 
 function sanitizeMetaToken(value, maxLen = 120) {
   return String(value || "")
@@ -91,16 +107,66 @@ function parseSingleMessage(raw) {
 function processMessagesAndReactions(rawMessages) {
   const userReactionsByMsg = new Map();
   const parsedRegularMessages = [];
+  const activitySeenByUid = {};
+  const legacyControlIds = [];
+
+  function recordMemberActivity(uid, name, serverMillis) {
+    if (!uid || !serverMillis) return;
+    if (!activitySeenByUid[uid]) {
+      activitySeenByUid[uid] = {
+        uid,
+        name: name || "Member",
+        maxSeenMillis: serverMillis
+      };
+    } else {
+      if (name) {
+        activitySeenByUid[uid].name = name;
+      }
+      if (serverMillis > activitySeenByUid[uid].maxSeenMillis) {
+        activitySeenByUid[uid].maxSeenMillis = serverMillis;
+      }
+    }
+  }
 
   for (const raw of rawMessages) {
+    // Ignore dedicated sync-state documents if ever present
+    if (raw.chatStateDoc) {
+      continue;
+    }
+
     const rawText = typeof raw.text === "string" ? raw.text : "";
-    const reactMatch = rawText.match(
+    const trimmedText = rawText.trim();
+    const uid = raw.senderUid;
+    const senderName = raw.senderName || "Member";
+    const serverMillis =
+      !raw.hasPendingWrites && raw.createdAt?.toMillis
+        ? raw.createdAt.toMillis()
+        : 0;
+
+    // Filter & queue cleanup for any legacy control tokens (PRESENCE / SEEN / TYPING)
+    const legacyControlMatch = trimmedText.match(
+      /^⟦(PRESENCE|SEEN|TYPING)\|([^⟦⟧]*)⟧$/u
+    );
+    if (legacyControlMatch) {
+      const [, kind, payload] = legacyControlMatch;
+      if (kind === "SEEN" && uid) {
+        const parts = payload.split("|");
+        const seenMs = Number(parts[1]) || serverMillis;
+        recordMemberActivity(uid, senderName, seenMs);
+      }
+      if (raw.id) {
+        legacyControlIds.push(raw.id);
+      }
+      continue;
+    }
+
+    // Emoji Reaction meta-events
+    const reactMatch = trimmedText.match(
       /^⟦(REACT|UNREACT)\|([^|⟦⟧]+)\|([^|⟦⟧]+)⟧$/u
     );
 
     if (reactMatch) {
       const [, action, targetId, emoji] = reactMatch;
-      const uid = raw.senderUid;
 
       if (!uid || !targetId) continue;
 
@@ -113,7 +179,7 @@ function processMessagesAndReactions(rawMessages) {
       if (action === "REACT") {
         msgMap.set(uid, {
           emoji,
-          senderName: raw.senderName || "Member"
+          senderName
         });
       } else if (action === "UNREACT") {
         const current = msgMap.get(uid);
@@ -122,9 +188,11 @@ function processMessagesAndReactions(rawMessages) {
         }
       }
 
+      recordMemberActivity(uid, senderName, serverMillis);
       continue;
     }
 
+    recordMemberActivity(uid, senderName, serverMillis);
     parsedRegularMessages.push(parseSingleMessage(raw));
   }
 
@@ -149,7 +217,12 @@ function processMessagesAndReactions(rawMessages) {
     );
   }
 
-  return { parsedRegularMessages, reactionsSummary };
+  return {
+    parsedRegularMessages,
+    reactionsSummary,
+    activitySeenByUid,
+    legacyControlIds
+  };
 }
 
 function Chat({ user, onBack }) {
@@ -161,6 +234,16 @@ function Chat({ user, onBack }) {
   const [deletingId, setDeletingId] = useState("");
   const [clearingAll, setClearingAll] = useState(false);
   const [error, setError] = useState("");
+
+  // Real-time Read Receipts & Typing States
+  const [syncRecords, setSyncRecords] = useState({});
+  const [latestMsgArrivalByUid, setLatestMsgArrivalByUid] = useState({});
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [isTabVisible, setIsTabVisible] = useState(() =>
+    typeof document === "undefined"
+      ? true
+      : document.visibilityState === "visible"
+  );
 
   // Reply, Swipe & Emoji States
   const [replyingTo, setReplyingTo] = useState(null);
@@ -176,6 +259,12 @@ function Chat({ user, onBack }) {
   const bottomRef = useRef(null);
   const textareaRef = useRef(null);
   const justSwipedRef = useRef(false);
+  const cleanedLegacyIdsRef = useRef(new Set());
+  const lastAckedSeenRef = useRef({ msgId: "", millis: 0 });
+  const isCurrentlyTypingRef = useRef(false);
+  const lastTypingSentAtRef = useRef(0);
+  const typingIdleTimerRef = useRef(null);
+
   const swipeRef = useRef({
     msgId: null,
     msg: null,
@@ -188,6 +277,87 @@ function Chat({ user, onBack }) {
   });
 
   const userName = getUserName(user?.email);
+  const currentUid = user?.uid || "";
+
+  // Auto-resize textarea smoothly while typing so all lines stay visible like WhatsApp
+  const syncTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 150)}px`;
+  }, []);
+
+  useEffect(() => {
+    syncTextareaHeight();
+  }, [message, syncTextareaHeight]);
+
+  // Stop broadcasting typing state cleanly
+  const stopTypingBroadcast = useCallback(() => {
+    if (typingIdleTimerRef.current) {
+      window.clearTimeout(typingIdleTimerRef.current);
+      typingIdleTimerRef.current = null;
+    }
+
+    if (!isCurrentlyTypingRef.current || !currentUid) return;
+
+    isCurrentlyTypingRef.current = false;
+    lastTypingSentAtRef.current = 0;
+
+    writeChatSyncState(currentUid, {
+      senderName: userName,
+      isTyping: false,
+      typingPulse: 0
+    });
+  }, [currentUid, userName]);
+
+  // Subscribe to real-time typing & read-receipt state across members
+  useEffect(() => {
+    const unsubscribe = subscribeToChatSyncState((records) => {
+      setSyncRecords(records);
+      setNowTick(Date.now());
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // Track tab visibility & window focus so viewing chat immediately triggers 2-tick read receipts
+  useEffect(() => {
+    function handleVisibilityOrFocus() {
+      const visible = document.visibilityState === "visible";
+      setIsTabVisible(visible);
+      if (!visible) {
+        stopTypingBroadcast();
+      }
+    }
+
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    window.addEventListener("pagehide", stopTypingBroadcast);
+    window.addEventListener("beforeunload", stopTypingBroadcast);
+
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      window.removeEventListener("pagehide", stopTypingBroadcast);
+      window.removeEventListener("beforeunload", stopTypingBroadcast);
+      stopTypingBroadcast();
+    };
+  }, [stopTypingBroadcast]);
+
+  // Tick timer while any typing record is active so stale typing bubbles auto-expire cleanly
+  useEffect(() => {
+    const anyTypingFlag = Object.values(syncRecords).some(
+      (rec) => rec?.isTyping && rec.lastTypingArrivalMs > 0
+    );
+
+    if (!anyTypingFlag) return undefined;
+
+    const intervalId = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 1000);
+
+    return () => window.clearInterval(intervalId);
+  }, [syncRecords]);
 
   // Close popovers when clicking outside
   useEffect(() => {
@@ -208,21 +378,45 @@ function Chat({ user, onBack }) {
     return () => document.removeEventListener("mousedown", handleOutsideClick);
   }, []);
 
-  // Listen for all group messages
+  // Listen for all group messages (including pending local writes for instant 1-tick while sending)
   useEffect(() => {
     const messagesRef = collection(db, "chatMessages");
 
-    const messagesQuery = query(
-      messagesRef,
-      orderBy("createdAt", "asc")
-    );
+    const messagesQuery = query(messagesRef, orderBy("createdAt", "asc"));
+
+    let isFirstSnapshot = true;
 
     const unsubscribe = onSnapshot(
       messagesQuery,
+      { includeMetadataChanges: true },
       (snapshot) => {
+        if (!isFirstSnapshot) {
+          const arrivalNow = Date.now();
+          const arrivedUids = [];
+          snapshot.docChanges().forEach((change) => {
+            if (change.type === "added") {
+              const data = change.doc.data();
+              if (data?.senderUid) {
+                arrivedUids.push(data.senderUid);
+              }
+            }
+          });
+          if (arrivedUids.length > 0) {
+            setLatestMsgArrivalByUid((prev) => {
+              const next = { ...prev };
+              arrivedUids.forEach((uid) => {
+                next[uid] = arrivalNow;
+              });
+              return next;
+            });
+          }
+        }
+        isFirstSnapshot = false;
+
         const messageList = snapshot.docs.map((item) => ({
           id: item.id,
-          ...item.data()
+          ...item.data({ serverTimestamps: "estimate" }),
+          hasPendingWrites: item.metadata.hasPendingWrites
         }));
 
         setMessages(messageList);
@@ -243,12 +437,7 @@ function Chat({ user, onBack }) {
   useEffect(() => {
     if (!user?.uid) return;
 
-    const hiddenRef = collection(
-      db,
-      "users",
-      user.uid,
-      "hiddenMessages"
-    );
+    const hiddenRef = collection(db, "users", user.uid, "hiddenMessages");
 
     const unsubscribe = onSnapshot(
       hiddenRef,
@@ -268,26 +457,220 @@ function Chat({ user, onBack }) {
     return () => unsubscribe();
   }, [user?.uid]);
 
-  const { parsedRegularMessages, reactionsSummary } = useMemo(
-    () => processMessagesAndReactions(messages),
-    [messages]
-  );
+  const {
+    parsedRegularMessages,
+    reactionsSummary,
+    activitySeenByUid,
+    legacyControlIds
+  } = useMemo(() => processMessagesAndReactions(messages), [messages]);
+
+  // Automatically clean up or hide any legacy PRESENCE / SEEN / TYPING documents from earlier sessions
+  useEffect(() => {
+    if (!user?.uid || legacyControlIds.length === 0) return;
+
+    const pendingCleanIds = legacyControlIds.filter(
+      (id) => !cleanedLegacyIdsRef.current.has(id)
+    );
+
+    if (pendingCleanIds.length === 0) return;
+
+    pendingCleanIds.forEach((id) => {
+      cleanedLegacyIdsRef.current.add(id);
+
+      deleteDoc(doc(db, "chatMessages", id)).catch(() => {
+        if (!hiddenMessageIds.has(id)) {
+          setDoc(doc(db, "users", user.uid, "hiddenMessages", id), {
+            hiddenAt: serverTimestamp()
+          }).catch(() => {});
+        }
+      });
+    });
+  }, [legacyControlIds, hiddenMessageIds, user?.uid]);
 
   // Show only regular messages not hidden by this user
   const visibleMessages = useMemo(
     () =>
-      parsedRegularMessages.filter(
-        (msg) => !hiddenMessageIds.has(msg.id)
-      ),
+      parsedRegularMessages.filter((msg) => !hiddenMessageIds.has(msg.id)),
     [parsedRegularMessages, hiddenMessageIds]
   );
 
-  // Scroll to the latest visible message when message count changes
+  // Mark incoming messages as viewed when Chat is open & visible (powers Telegram 2-tick read receipts)
+  useEffect(() => {
+    if (
+      loading ||
+      !currentUid ||
+      !isTabVisible ||
+      (typeof document !== "undefined" &&
+        document.visibilityState !== "visible")
+    ) {
+      return;
+    }
+
+    let latestIncoming = null;
+    for (let i = visibleMessages.length - 1; i >= 0; i -= 1) {
+      const candidate = visibleMessages[i];
+      if (
+        candidate.senderUid &&
+        candidate.senderUid !== currentUid &&
+        !candidate.hasPendingWrites &&
+        candidate.createdAt?.toMillis
+      ) {
+        latestIncoming = candidate;
+        break;
+      }
+    }
+
+    if (!latestIncoming) return;
+
+    const incomingMillis = latestIncoming.createdAt.toMillis();
+    const mySyncRecord = syncRecords[currentUid];
+
+    if (
+      mySyncRecord &&
+      (mySyncRecord.lastSeenMsgId === latestIncoming.id ||
+        (mySyncRecord.lastSeenAtMillis || 0) >= incomingMillis)
+    ) {
+      lastAckedSeenRef.current = {
+        msgId: latestIncoming.id,
+        millis: Math.max(lastAckedSeenRef.current.millis, incomingMillis)
+      };
+      return;
+    }
+
+    if (
+      lastAckedSeenRef.current.msgId === latestIncoming.id ||
+      lastAckedSeenRef.current.millis >= incomingMillis
+    ) {
+      return;
+    }
+
+    lastAckedSeenRef.current = {
+      msgId: latestIncoming.id,
+      millis: incomingMillis
+    };
+
+    writeChatSyncState(currentUid, {
+      senderName: userName,
+      lastSeenMsgId: latestIncoming.id,
+      lastSeenAtMillis: incomingMillis
+    });
+  }, [loading, currentUid, userName, isTabVisible, visibleMessages, syncRecords]);
+
+  // Compute members currently typing (excluding current user for incoming WhatsApp typing box)
+  const typingOtherUsers = useMemo(() => {
+    const activeTypers = [];
+
+    Object.values(syncRecords).forEach((rec) => {
+      if (!rec?.uid || rec.uid === currentUid) return;
+
+      const lastMsgArrival = latestMsgArrivalByUid[rec.uid] || 0;
+      const freshTyping =
+        rec.isTyping &&
+        rec.lastTypingArrivalMs > 0 &&
+        rec.lastTypingArrivalMs >= lastMsgArrival &&
+        nowTick - rec.lastTypingArrivalMs < TYPING_STALE_WINDOW_MS;
+
+      if (freshTyping) {
+        activeTypers.push({
+          uid: rec.uid,
+          name: rec.name || "Member"
+        });
+      }
+    });
+
+    return activeTypers;
+  }, [syncRecords, currentUid, nowTick, latestMsgArrivalByUid]);
+
+  // Determine which other members have viewed a sent message
+  const getViewedByNames = useCallback(
+    (msg) => {
+      if (!msg || msg.hasPendingWrites || !msg.createdAt?.toMillis) {
+        return [];
+      }
+
+      const msgMillis = msg.createdAt.toMillis();
+      const viewersByUid = new Map();
+
+      Object.values(syncRecords).forEach((rec) => {
+        if (!rec?.uid || rec.uid === msg.senderUid) return;
+        if (
+          rec.lastSeenMsgId === msg.id ||
+          (rec.lastSeenAtMillis > 0 && rec.lastSeenAtMillis >= msgMillis)
+        ) {
+          viewersByUid.set(rec.uid, rec.name || "Member");
+        }
+      });
+
+      Object.values(activitySeenByUid).forEach((entry) => {
+        if (!entry?.uid || entry.uid === msg.senderUid) return;
+        if (entry.maxSeenMillis >= msgMillis) {
+          viewersByUid.set(entry.uid, entry.name || "Member");
+        }
+      });
+
+      return Array.from(viewersByUid.values());
+    },
+    [syncRecords, activitySeenByUid]
+  );
+
+  // Scroll to the bottom when new messages or typing bubble arrive
   useEffect(() => {
     bottomRef.current?.scrollIntoView({
       behavior: "smooth"
     });
-  }, [visibleMessages.length]);
+  }, [visibleMessages.length, typingOtherUsers.length]);
+
+  // Handle typing input & broadcast live typing status to all group members
+  function handleMessageInputChange(e) {
+    const nextValue = e.target.value;
+    setMessage(nextValue);
+
+    if (!currentUid) return;
+
+    if (!nextValue.trim()) {
+      stopTypingBroadcast();
+      return;
+    }
+
+    const now = Date.now();
+    if (
+      !isCurrentlyTypingRef.current ||
+      now - lastTypingSentAtRef.current >= TYPING_BROADCAST_THROTTLE_MS
+    ) {
+      isCurrentlyTypingRef.current = true;
+      lastTypingSentAtRef.current = now;
+
+      writeChatSyncState(currentUid, {
+        senderName: userName,
+        isTyping: true,
+        typingPulse: now
+      });
+    }
+
+    if (typingIdleTimerRef.current) {
+      window.clearTimeout(typingIdleTimerRef.current);
+    }
+
+    typingIdleTimerRef.current = window.setTimeout(() => {
+      stopTypingBroadcast();
+    }, TYPING_IDLE_STOP_MS);
+  }
+
+  // Allow Enter to send on desktop (Shift+Enter inserts a new line like WhatsApp Web)
+  function handleComposerKeyDown(e) {
+    if (
+      e.key === "Enter" &&
+      !e.shiftKey &&
+      !e.nativeEvent?.isComposing &&
+      (typeof window === "undefined" ||
+        !window.matchMedia?.("(pointer: coarse)")?.matches)
+    ) {
+      e.preventDefault();
+      if (message.trim() && !sending) {
+        handleSend(e);
+      }
+    }
+  }
 
   // Send a message (supports Reply)
   async function handleSend(e) {
@@ -308,6 +691,12 @@ function Chat({ user, onBack }) {
       finalPayloadText = `${header}${messageText.slice(0, maxBodyLength)}`;
     }
 
+    // Clear composer & stop typing indicator immediately for snappy Telegram/WhatsApp feel
+    setMessage("");
+    setReplyingTo(null);
+    setShowComposerEmojis(false);
+    stopTypingBroadcast();
+
     try {
       setSending(true);
       setError("");
@@ -318,12 +707,9 @@ function Chat({ user, onBack }) {
         text: finalPayloadText,
         createdAt: serverTimestamp()
       });
-
-      setMessage("");
-      setReplyingTo(null);
-      setShowComposerEmojis(false);
     } catch (err) {
       console.error("Message sending error:", err);
+      setMessage(messageText);
       setError("Message could not be sent. Please try again.");
     } finally {
       setSending(false);
@@ -505,7 +891,26 @@ function Chat({ user, onBack }) {
 
   // Insert emoji into message composer
   function handleInsertComposerEmoji(emoji) {
-    setMessage((prev) => `${prev}${emoji}`.slice(0, 2000));
+    setMessage((prev) => {
+      const updated = `${prev}${emoji}`.slice(0, 2000);
+      if (currentUid && updated.trim()) {
+        const now = Date.now();
+        isCurrentlyTypingRef.current = true;
+        lastTypingSentAtRef.current = now;
+        writeChatSyncState(currentUid, {
+          senderName: userName,
+          isTyping: true,
+          typingPulse: now
+        });
+        if (typingIdleTimerRef.current) {
+          window.clearTimeout(typingIdleTimerRef.current);
+        }
+        typingIdleTimerRef.current = window.setTimeout(() => {
+          stopTypingBroadcast();
+        }, TYPING_IDLE_STOP_MS);
+      }
+      return updated;
+    });
     textareaRef.current?.focus();
   }
 
@@ -564,10 +969,7 @@ function Chat({ user, onBack }) {
       for (let i = 0; i < messagesToHide.length; i += batchSize) {
         const batch = writeBatch(db);
 
-        const messageChunk = messagesToHide.slice(
-          i,
-          i + batchSize
-        );
+        const messageChunk = messagesToHide.slice(i, i + batchSize);
 
         messageChunk.forEach((msg) => {
           const hiddenRef = doc(
@@ -642,6 +1044,13 @@ function Chat({ user, onBack }) {
     });
   }
 
+  const typingHeaderLabel =
+    typingOtherUsers.length === 1
+      ? `${typingOtherUsers[0].name} is typing...`
+      : typingOtherUsers.length > 1
+        ? `${typingOtherUsers.map((t) => t.name).join(", ")} are typing...`
+        : "";
+
   return (
     <div className="chat-page">
 
@@ -662,6 +1071,11 @@ function Chat({ user, onBack }) {
 
         <div className="chat-header-info">
           <h2>Chat</h2>
+          {typingHeaderLabel && (
+            <span className="chat-header-typing-subtitle">
+              {typingHeaderLabel}
+            </span>
+          )}
         </div>
 
         <div className="chat-header-right">
@@ -697,7 +1111,7 @@ function Chat({ user, onBack }) {
               <div className="chat-loader" />
               <p>Loading your conversations...</p>
             </div>
-          ) : visibleMessages.length === 0 ? (
+          ) : visibleMessages.length === 0 && typingOtherUsers.length === 0 ? (
             <div className="chat-empty">
 
               <div className="empty-chat-icon">
@@ -741,6 +1155,12 @@ function Chat({ user, onBack }) {
 
                 const isSwipingThis =
                   swipeState.msgId === msg.id && swipeState.offset > 0;
+
+                const isPendingSend = Boolean(msg.hasPendingWrites);
+                const viewedByNames = isOwnMessage
+                  ? getViewedByNames(msg)
+                  : [];
+                const isViewedByOthers = viewedByNames.length > 0;
 
                 return (
                   <div key={msg.id} id={`chat-msg-${msg.id}`}>
@@ -924,9 +1344,42 @@ function Chat({ user, onBack }) {
 
                             <p className="message-text">{msg.cleanText}</p>
 
-                            <span className="message-time">
-                              {formatTime(msg.createdAt)}
-                            </span>
+                            <div className="message-meta-footer">
+                              <span className="message-time">
+                                {formatTime(msg.createdAt)}
+                              </span>
+
+                              {/* Telegram-style ticks: 1 tick while sending/sent -> 2 ticks after viewing */}
+                              {isOwnMessage && (
+                                <span
+                                  className={`message-tick-status ${
+                                    isViewedByOthers
+                                      ? "tick-viewed"
+                                      : isPendingSend
+                                        ? "tick-sending"
+                                        : "tick-sent"
+                                  }`}
+                                  title={
+                                    isViewedByOthers
+                                      ? `Viewed by ${viewedByNames.join(", ")}`
+                                      : isPendingSend
+                                        ? "Sending (1 tick)..."
+                                        : "Sent (1 tick)"
+                                  }
+                                  aria-label={
+                                    isViewedByOthers
+                                      ? "Viewed (2 ticks)"
+                                      : "Sent (1 tick)"
+                                  }
+                                >
+                                  {isViewedByOthers ? (
+                                    <CheckCheck size={16} strokeWidth={2.7} />
+                                  ) : (
+                                    <Check size={15} strokeWidth={2.6} />
+                                  )}
+                                </span>
+                              )}
+                            </div>
 
                           </div>
 
@@ -984,6 +1437,32 @@ function Chat({ user, onBack }) {
                 );
               })}
 
+              {/* WhatsApp-Style Little Typing Message Box Displayed to All Members */}
+              {typingOtherUsers.map((typer) => (
+                <div
+                  key={`typing-${typer.uid}`}
+                  className="message-row other-message typing-indicator-row"
+                  aria-live="polite"
+                >
+                  <div className="message-avatar typing-avatar">
+                    {getInitials(typer.name)}
+                  </div>
+
+                  <div className="typing-message-bubble">
+                    <span className="typing-bubble-sender">{typer.name}</span>
+
+                    <div
+                      className="whatsapp-typing-dots"
+                      aria-label={`${typer.name} is typing`}
+                    >
+                      <span className="typing-dot" />
+                      <span className="typing-dot" />
+                      <span className="typing-dot" />
+                    </div>
+                  </div>
+                </div>
+              ))}
+
               <div ref={bottomRef} />
 
             </div>
@@ -1038,7 +1517,9 @@ function Chat({ user, onBack }) {
                 : "Write a message to your group..."
             }
             value={message}
-            onChange={(e) => setMessage(e.target.value)}
+            onChange={handleMessageInputChange}
+            onKeyDown={handleComposerKeyDown}
+            onBlur={stopTypingBroadcast}
             maxLength={2000}
             rows={1}
             aria-label="Write a message"
