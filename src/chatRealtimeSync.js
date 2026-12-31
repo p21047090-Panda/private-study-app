@@ -2,29 +2,57 @@ import {
   collection,
   doc,
   setDoc,
-  deleteDoc,
+  addDoc,
+  updateDoc,
   onSnapshot,
-  query,
-  where,
   serverTimestamp
 } from "firebase/firestore";
 
 import { db } from "./firebase";
 
-const PRIMARY_COLLECTION = "chatMessages";
-const FALLBACK_COLLECTION = "examMarks";
-const BROADCAST_CHANNEL_NAME = "private_study_chat_sync_v2";
-const INITIAL_TYPING_FRESH_WINDOW_MS = 6000;
+const SYNC_COLLECTION = "examMarks";
+const SYNC_PREFIX = "⟦CHAT_SYNC|";
+const SYNC_SUFFIX = "⟧";
+const BROADCAST_CHANNEL_NAME = "private_study_chat_sync_v3";
+const INITIAL_TYPING_FRESH_WINDOW_MS = 6500;
 
-let primaryWriteBlocked = false;
 const localStateByUid = new Map();
+const resolvedDocIdByUid = new Map();
+const writeQueueByUid = new Map();
 
-function getStateDocId(uid) {
-  return `chat_state_${uid}`;
+export function isChatSyncRecord(record) {
+  if (!record) return false;
+  const id = String(record.id || "");
+  const examName = String(record.examName || "");
+  return id.startsWith("chat_sync_") || examName.startsWith(SYNC_PREFIX);
 }
 
-function openSyncBroadcastChannel() {
-  if (typeof window === "undefined" || typeof BroadcastChannel === "undefined") {
+function encodeSyncExamName(state) {
+  const typingBit = state.isTyping ? "1" : "0";
+  const pulse = Number(state.typingPulse) || 0;
+  return `${SYNC_PREFIX}${typingBit}|${pulse}${SYNC_SUFFIX}`;
+}
+
+function decodeSyncExamName(examName) {
+  const raw = String(examName || "");
+  if (!raw.startsWith(SYNC_PREFIX) || !raw.endsWith(SYNC_SUFFIX)) {
+    return null;
+  }
+
+  const body = raw.slice(SYNC_PREFIX.length, raw.length - SYNC_SUFFIX.length);
+  const [typingBit = "0", pulseStr = "0"] = body.split("|");
+
+  return {
+    isTyping: typingBit === "1",
+    typingPulse: Number(pulseStr) || 0
+  };
+}
+
+function openBroadcastChannel() {
+  if (
+    typeof window === "undefined" ||
+    typeof BroadcastChannel === "undefined"
+  ) {
     return null;
   }
 
@@ -35,16 +63,67 @@ function openSyncBroadcastChannel() {
   }
 }
 
-export async function writeChatSyncState(uid, partialState = {}) {
-  if (!uid) return;
+async function persistSyncDocToFirestore(uid, merged) {
+  const baseRecord = {
+    examName: encodeSyncExamName(merged),
+    marksObtained: 1,
+    totalMarks: 1,
+    addedByUid: uid,
+    addedByName: merged.senderName || "Member"
+  };
+
+  const knownDocId = resolvedDocIdByUid.get(uid);
+
+  if (knownDocId) {
+    try {
+      await updateDoc(doc(db, SYNC_COLLECTION, knownDocId), baseRecord);
+      return;
+    } catch {
+      resolvedDocIdByUid.delete(uid);
+    }
+  }
+
+  const deterministicId = `chat_sync_${uid}`;
+  const deterministicRef = doc(db, SYNC_COLLECTION, deterministicId);
+
+  try {
+    await updateDoc(deterministicRef, baseRecord);
+    resolvedDocIdByUid.set(uid, deterministicId);
+    return;
+  } catch {
+    // Document does not exist yet or needs initial create with `createdAt`
+  }
+
+  try {
+    await setDoc(deterministicRef, {
+      ...baseRecord,
+      createdAt: serverTimestamp()
+    });
+    resolvedDocIdByUid.set(uid, deterministicId);
+    return;
+  } catch {
+    // Fallback to auto-ID `addDoc`
+  }
+
+  try {
+    const createdRef = await addDoc(collection(db, SYNC_COLLECTION), {
+      ...baseRecord,
+      createdAt: serverTimestamp()
+    });
+    resolvedDocIdByUid.set(uid, createdRef.id);
+  } catch (err) {
+    console.warn("Chat sync write warning:", err?.message || err);
+  }
+}
+
+export function writeChatSyncState(uid, partialState = {}) {
+  if (!uid) return Promise.resolve();
 
   const prev = localStateByUid.get(uid) || {
     senderUid: uid,
     senderName: "Member",
     isTyping: false,
-    typingPulse: 0,
-    lastSeenMsgId: "",
-    lastSeenAtMillis: 0
+    typingPulse: 0
   };
 
   const merged = {
@@ -57,21 +136,12 @@ export async function writeChatSyncState(uid, partialState = {}) {
     typingPulse:
       typeof partialState.typingPulse === "number"
         ? partialState.typingPulse
-        : prev.typingPulse,
-    lastSeenMsgId:
-      partialState.lastSeenMsgId !== undefined
-        ? partialState.lastSeenMsgId
-        : prev.lastSeenMsgId,
-    lastSeenAtMillis: Math.max(
-      Number(partialState.lastSeenAtMillis) || 0,
-      Number(prev.lastSeenAtMillis) || 0
-    )
+        : prev.typingPulse
   };
 
   localStateByUid.set(uid, merged);
 
-  // Instant same-browser tab broadcast
-  const channel = openSyncBroadcastChannel();
+  const channel = openBroadcastChannel();
   if (channel) {
     try {
       channel.postMessage({
@@ -88,85 +158,27 @@ export async function writeChatSyncState(uid, partialState = {}) {
     }
   }
 
-  const docId = getStateDocId(uid);
+  const previousPromise = writeQueueByUid.get(uid) || Promise.resolve();
+  const nextPromise = previousPromise
+    .catch(() => {})
+    .then(() => {
+      const latestForUid = localStateByUid.get(uid) || merged;
+      return persistSyncDocToFirestore(uid, latestForUid);
+    });
 
-  // Tier 1: Store state doc in chatMessages WITHOUT `createdAt`
-  // (Firestore `orderBy("createdAt")` completely excludes documents without `createdAt`,
-  // so this never appears as a chat bubble on any client version.)
-  if (!primaryWriteBlocked) {
-    try {
-      await setDoc(
-        doc(db, PRIMARY_COLLECTION, docId),
-        {
-          chatStateDoc: true,
-          senderUid: uid,
-          senderName: merged.senderName,
-          text: "",
-          isTyping: merged.isTyping,
-          typingPulse: merged.typingPulse,
-          lastSeenMsgId: merged.lastSeenMsgId,
-          lastSeenAtMillis: merged.lastSeenAtMillis,
-          stateUpdatedAt: serverTimestamp()
-        },
-        { merge: true }
-      );
-      return;
-    } catch {
-      primaryWriteBlocked = true;
-      // Clean up any partial Tier 1 doc silently if delete is permitted
-      deleteDoc(doc(db, PRIMARY_COLLECTION, docId)).catch(() => {});
-    }
-  }
-
-  // Tier 2 fallback: Store state doc WITHOUT `createdAt` in examMarks
-  // (Firestore `orderBy("createdAt", "desc")` in ExamMarks completely excludes documents without `createdAt`.)
-  try {
-    await setDoc(
-      doc(db, FALLBACK_COLLECTION, docId),
-      {
-        chatStateDoc: true,
-        examName: "__chat_state__",
-        marksObtained: 0,
-        totalMarks: 1,
-        addedByUid: uid,
-        addedByName: merged.senderName,
-        senderUid: uid,
-        senderName: merged.senderName,
-        isTyping: merged.isTyping,
-        typingPulse: merged.typingPulse,
-        lastSeenMsgId: merged.lastSeenMsgId,
-        lastSeenAtMillis: merged.lastSeenAtMillis,
-        stateUpdatedAt: serverTimestamp()
-      },
-      { merge: true }
-    );
-  } catch {
-    // Ignore fallback write error silently so chat UI is never disrupted
-  }
+  writeQueueByUid.set(uid, nextPromise);
+  return nextPromise;
 }
 
 export function subscribeToChatSyncState(onUpdate) {
-  const sourceMaps = {
-    primary: new Map(),
-    fallback: new Map(),
-    broadcast: new Map()
-  };
-
-  const arrivalMeta = {
-    primary: new Map(),
-    fallback: new Map()
-  };
+  const firestoreByUid = new Map();
+  const broadcastByUid = new Map();
+  const arrivalMetaByDocId = new Map();
 
   function emitMerged() {
     const combinedByUid = {};
 
-    const allSources = [
-      sourceMaps.primary,
-      sourceMaps.fallback,
-      sourceMaps.broadcast
-    ];
-
-    for (const srcMap of allSources) {
+    for (const srcMap of [firestoreByUid, broadcastByUid]) {
       for (const [uid, entry] of srcMap.entries()) {
         if (!uid) continue;
 
@@ -178,14 +190,6 @@ export function subscribeToChatSyncState(onUpdate) {
 
         const useNewerTyping =
           (entry.typingEventMs || 0) >= (existing.typingEventMs || 0);
-        const bestSeenMillis = Math.max(
-          existing.lastSeenAtMillis || 0,
-          entry.lastSeenAtMillis || 0
-        );
-        const bestSeenMsgId =
-          (entry.lastSeenAtMillis || 0) >= (existing.lastSeenAtMillis || 0)
-            ? entry.lastSeenMsgId || existing.lastSeenMsgId
-            : existing.lastSeenMsgId || entry.lastSeenMsgId;
 
         combinedByUid[uid] = {
           uid,
@@ -198,8 +202,9 @@ export function subscribeToChatSyncState(onUpdate) {
             existing.typingEventMs || 0,
             entry.typingEventMs || 0
           ),
-          lastSeenMsgId: bestSeenMsgId || "",
-          lastSeenAtMillis: bestSeenMillis
+          typingPulse: useNewerTyping
+            ? entry.typingPulse || 0
+            : existing.typingPulse || 0
         };
       }
     }
@@ -207,97 +212,103 @@ export function subscribeToChatSyncState(onUpdate) {
     onUpdate(combinedByUid);
   }
 
-  function attachCollectionListener(collectionName, key) {
-    let isInitialSnapshot = true;
-    const metaMap = arrivalMeta[key];
-    const targetMap = sourceMaps[key];
+  let isInitialSnapshot = true;
 
-    const stateQuery = query(
-      collection(db, collectionName),
-      where("chatStateDoc", "==", true)
-    );
+  const unsubscribeFirestore = onSnapshot(
+    collection(db, SYNC_COLLECTION),
+    (snapshot) => {
+      const nowLocal = Date.now();
+      const latestDocPerUid = new Map();
 
-    return onSnapshot(
-      stateQuery,
-      (snapshot) => {
-        const nowLocal = Date.now();
+      snapshot.docChanges().forEach((change) => {
+        const docId = change.doc.id;
+        const data = change.doc.data();
 
-        snapshot.docChanges().forEach((change) => {
-          const data = change.doc.data();
-          const uid = data.senderUid || data.addedByUid || "";
-          if (!uid) return;
+        if (!isChatSyncRecord({ id: docId, ...data })) {
+          return;
+        }
 
-          if (change.type === "removed") {
-            metaMap.delete(uid);
-            targetMap.delete(uid);
-            return;
-          }
+        const uid = data.addedByUid || "";
+        if (!uid) return;
 
-          const prevMeta = metaMap.get(uid);
-          const serverMs = data.stateUpdatedAt?.toMillis?.() || 0;
-          const typingPulse = Number(data.typingPulse) || 0;
-          const isTyping = Boolean(data.isTyping);
+        if (change.type === "removed") {
+          arrivalMetaByDocId.delete(docId);
+          firestoreByUid.delete(uid);
+          return;
+        }
 
-          let lastTypingArrivalMs = prevMeta?.lastTypingArrivalMs || 0;
-          let typingEventMs = prevMeta?.typingEventMs || 0;
+        if (!resolvedDocIdByUid.has(uid) || docId === `chat_sync_${uid}`) {
+          resolvedDocIdByUid.set(uid, docId);
+        }
 
-          if (isInitialSnapshot) {
-            const withinFreshWindow =
-              isTyping &&
-              serverMs > 0 &&
-              Math.abs(nowLocal - serverMs) < INITIAL_TYPING_FRESH_WINDOW_MS;
-            lastTypingArrivalMs = withinFreshWindow ? nowLocal : 0;
-            typingEventMs = withinFreshWindow ? nowLocal : serverMs;
-          } else if (isTyping) {
-            if (
-              !prevMeta ||
-              !prevMeta.wasTyping ||
-              prevMeta.typingPulse !== typingPulse
-            ) {
-              lastTypingArrivalMs = nowLocal;
-              typingEventMs = nowLocal;
-            }
-          } else {
-            lastTypingArrivalMs = 0;
+        const decoded = decodeSyncExamName(data.examName);
+        if (!decoded) return;
+
+        const prevMeta = arrivalMetaByDocId.get(docId);
+        const isTyping = decoded.isTyping;
+        const typingPulse = decoded.typingPulse;
+
+        let lastTypingArrivalMs = prevMeta?.lastTypingArrivalMs || 0;
+        let typingEventMs = prevMeta?.typingEventMs || 0;
+
+        if (isInitialSnapshot) {
+          const withinFreshWindow =
+            isTyping &&
+            typingPulse > 0 &&
+            Math.abs(nowLocal - typingPulse) < INITIAL_TYPING_FRESH_WINDOW_MS;
+          lastTypingArrivalMs = withinFreshWindow ? nowLocal : 0;
+          typingEventMs = withinFreshWindow ? nowLocal : typingPulse;
+        } else if (isTyping) {
+          if (
+            !prevMeta ||
+            !prevMeta.wasTyping ||
+            prevMeta.typingPulse !== typingPulse
+          ) {
+            lastTypingArrivalMs = nowLocal;
             typingEventMs = nowLocal;
           }
+        } else {
+          lastTypingArrivalMs = 0;
+          typingEventMs = nowLocal;
+        }
 
-          metaMap.set(uid, {
-            wasTyping: isTyping,
-            typingPulse,
-            lastTypingArrivalMs,
-            typingEventMs
-          });
-
-          targetMap.set(uid, {
-            uid,
-            name: data.senderName || data.addedByName || "Member",
-            isTyping,
-            lastTypingArrivalMs,
-            typingEventMs,
-            lastSeenMsgId: data.lastSeenMsgId || "",
-            lastSeenAtMillis: Number(data.lastSeenAtMillis) || 0
-          });
+        arrivalMetaByDocId.set(docId, {
+          uid,
+          wasTyping: isTyping,
+          typingPulse,
+          lastTypingArrivalMs,
+          typingEventMs,
+          name: data.addedByName || "Member"
         });
+      });
 
-        isInitialSnapshot = false;
-        emitMerged();
-      },
-      () => {
-        if (key === "primary") {
-          primaryWriteBlocked = true;
+      for (const meta of arrivalMetaByDocId.values()) {
+        const prev = latestDocPerUid.get(meta.uid);
+        if (!prev || (meta.typingEventMs || 0) >= (prev.typingEventMs || 0)) {
+          latestDocPerUid.set(meta.uid, {
+            uid: meta.uid,
+            name: meta.name,
+            isTyping: meta.wasTyping,
+            typingPulse: meta.typingPulse,
+            lastTypingArrivalMs: meta.lastTypingArrivalMs,
+            typingEventMs: meta.typingEventMs
+          });
         }
       }
-    );
-  }
 
-  const unsubPrimary = attachCollectionListener(PRIMARY_COLLECTION, "primary");
-  const unsubFallback = attachCollectionListener(
-    FALLBACK_COLLECTION,
-    "fallback"
+      for (const [uid, entry] of latestDocPerUid.entries()) {
+        firestoreByUid.set(uid, entry);
+      }
+
+      isInitialSnapshot = false;
+      emitMerged();
+    },
+    (err) => {
+      console.warn("Chat sync listener warning:", err?.message || err);
+    }
   );
 
-  const channel = openSyncBroadcastChannel();
+  const channel = openBroadcastChannel();
   if (channel) {
     channel.onmessage = (event) => {
       const msg = event?.data;
@@ -305,14 +316,13 @@ export function subscribeToChatSyncState(onUpdate) {
 
       const p = msg.payload;
       const nowLocal = Date.now();
-      sourceMaps.broadcast.set(p.senderUid, {
+      broadcastByUid.set(p.senderUid, {
         uid: p.senderUid,
         name: p.senderName || "Member",
         isTyping: Boolean(p.isTyping),
+        typingPulse: Number(p.typingPulse) || 0,
         lastTypingArrivalMs: p.isTyping ? nowLocal : 0,
-        typingEventMs: nowLocal,
-        lastSeenMsgId: p.lastSeenMsgId || "",
-        lastSeenAtMillis: Number(p.lastSeenAtMillis) || 0
+        typingEventMs: nowLocal
       });
 
       emitMerged();
@@ -320,8 +330,7 @@ export function subscribeToChatSyncState(onUpdate) {
   }
 
   return () => {
-    unsubPrimary();
-    unsubFallback();
+    unsubscribeFirestore();
     if (channel) {
       channel.close();
     }

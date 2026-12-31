@@ -26,6 +26,7 @@ import {
 
 import { db } from "./firebase";
 import { getUserName } from "./userProfiles";
+import { isChatSyncRecord } from "./chatRealtimeSync";
 
 import "./ExamMarks.css";
 
@@ -55,10 +56,12 @@ function ExamMarks({ user, onBack }) {
     const unsubscribe = onSnapshot(
       marksQuery,
       (snapshot) => {
-        const records = snapshot.docs.map((item) => ({
-          id: item.id,
-          ...item.data()
-        }));
+        const records = snapshot.docs
+          .map((item) => ({
+            id: item.id,
+            ...item.data()
+          }))
+          .filter((record) => !isChatSyncRecord(record));
 
         setMarks(records);
         setLoading(false);
