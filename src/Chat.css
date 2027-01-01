@@ -764,6 +764,7 @@
   height: 43px;
   min-height: 43px;
   max-height: 160px;
+  margin: 0;
   padding: 10px 4px;
   box-sizing: border-box;
   border: none;
@@ -775,7 +776,12 @@
   font-family: inherit;
   font-size: 14px;
   line-height: 1.5;
-  transition: height 0.12s ease;
+}
+
+.chat-input-area textarea:placeholder-shown {
+  white-space: nowrap;
+  overflow-x: hidden;
+  text-overflow: ellipsis;
 }
 
 .chat-input-area textarea::-webkit-scrollbar {
@@ -1263,6 +1269,7 @@
 
   .chat-input-area textarea {
     font-size: 13px;
+    height: 40px;
     min-height: 40px;
   }
 

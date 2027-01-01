@@ -1,6 +1,7 @@
 import {
   useState,
   useEffect,
+  useLayoutEffect,
   useRef,
   useMemo,
   useCallback
@@ -220,6 +221,7 @@ function Chat({ user, onBack }) {
 
   const bottomRef = useRef(null);
   const textareaRef = useRef(null);
+  const sendingLockRef = useRef(false);
   const justSwipedRef = useRef(false);
   const cleanedLegacyIdsRef = useRef(new Set());
   const isCurrentlyTypingRef = useRef(false);
@@ -240,30 +242,79 @@ function Chat({ user, onBack }) {
   const userName = getUserName(user?.email);
   const currentUid = user?.uid || "";
 
-  // Smoothly auto-expand multi-line message input box so all typed text stays visible
-  const syncTextareaHeight = useCallback(() => {
+  // Get the default single-line height matching CSS desktop/mobile breakpoints
+  const getDefaultTextareaHeight = useCallback(() => {
+    if (typeof window === "undefined") return 43;
+    const isMobileViewport = window.matchMedia
+      ? window.matchMedia("(max-width: 600px)").matches
+      : window.innerWidth <= 600;
+    return isMobileViewport ? 40 : 43;
+  }, []);
+
+  // Immediately snap the typing box back to its original single-line height
+  const resetTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
 
-    const minHeight =
-      typeof window !== "undefined" && window.innerWidth <= 600 ? 40 : 43;
-    const maxHeight = 160;
+    const defaultHeight = getDefaultTextareaHeight();
+    el.style.height = `${defaultHeight}px`;
+    el.style.overflowY = "hidden";
+    el.scrollTop = 0;
+  }, [getDefaultTextareaHeight]);
 
-    el.style.height = "0px";
-    const measured = el.scrollHeight;
-    const targetHeight = Math.min(Math.max(measured, minHeight), maxHeight);
+  // Auto-resize multi-line message input box when typing, deleting, or clearing text
+  const syncTextareaHeight = useCallback(
+    (overrideValue) => {
+      const el = textareaRef.current;
+      if (!el) return;
 
-    el.style.height = `${targetHeight}px`;
-    el.style.overflowY = measured > maxHeight ? "auto" : "hidden";
-  }, []);
+      const minHeight = getDefaultTextareaHeight();
+      const maxHeight = 160;
+      const currentValue =
+        typeof overrideValue === "string" ? overrideValue : el.value;
 
-  useEffect(() => {
-    syncTextareaHeight();
+      if (!currentValue || currentValue.length === 0) {
+        el.style.height = `${minHeight}px`;
+        el.style.overflowY = "hidden";
+        el.scrollTop = 0;
+        return;
+      }
+
+      const prevMinHeight = el.style.minHeight;
+      el.style.minHeight = "0px";
+      el.style.height = "0px";
+
+      const measured = el.scrollHeight;
+      el.style.minHeight = prevMinHeight;
+
+      const targetHeight = Math.min(
+        Math.max(measured, minHeight),
+        maxHeight
+      );
+
+      el.style.height = `${targetHeight}px`;
+      el.style.overflowY = measured > maxHeight ? "auto" : "hidden";
+    },
+    [getDefaultTextareaHeight]
+  );
+
+  useLayoutEffect(() => {
+    syncTextareaHeight(message);
   }, [message, syncTextareaHeight]);
 
   useEffect(() => {
-    window.addEventListener("resize", syncTextareaHeight);
-    return () => window.removeEventListener("resize", syncTextareaHeight);
+    const handleViewportResize = () => {
+      syncTextareaHeight();
+    };
+
+    window.addEventListener("resize", handleViewportResize);
+    const visualViewport = window.visualViewport;
+    visualViewport?.addEventListener("resize", handleViewportResize);
+
+    return () => {
+      window.removeEventListener("resize", handleViewportResize);
+      visualViewport?.removeEventListener("resize", handleViewportResize);
+    };
   }, [syncTextareaHeight]);
 
   // Stop broadcasting typing state cleanly
@@ -560,6 +611,7 @@ function Chat({ user, onBack }) {
   function handleMessageInputChange(e) {
     const nextValue = e.target.value;
     setMessage(nextValue);
+    syncTextareaHeight(nextValue);
 
     if (!nextValue.trim()) {
       stopTypingBroadcast();
@@ -569,17 +621,22 @@ function Chat({ user, onBack }) {
     triggerTypingBroadcast();
   }
 
-  // Allow Enter to send on desktop while Shift+Enter adds a new line (and smoothly auto-expands)
+  // Desktop shortcut: Ctrl + Enter sends message, while Enter alone creates a new line
   function handleComposerKeyDown(e) {
-    if (
-      e.key === "Enter" &&
-      !e.shiftKey &&
-      !e.nativeEvent?.isComposing &&
-      (typeof window === "undefined" ||
-        !window.matchMedia?.("(pointer: coarse)")?.matches)
-    ) {
+    if (e.key !== "Enter") return;
+
+    if (e.nativeEvent?.isComposing || e.isComposing) return;
+
+    const isCtrlEnter =
+      e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+
+    if (isCtrlEnter) {
       e.preventDefault();
-      if (message.trim() && !sending) {
+      e.stopPropagation();
+
+      if (e.repeat) return;
+
+      if (message.trim() && !sending && !sendingLockRef.current) {
         handleSend(e);
       }
     }
@@ -587,11 +644,18 @@ function Chat({ user, onBack }) {
 
   // Send a message (supports Reply)
   async function handleSend(e) {
-    e.preventDefault();
+    if (e?.preventDefault) {
+      e.preventDefault();
+    }
 
-    const messageText = message.trim();
+    const rawMessage = message;
+    const messageText = rawMessage.trim();
 
-    if (!messageText || !user?.uid || sending) return;
+    if (!messageText || !user?.uid || sending || sendingLockRef.current) {
+      return;
+    }
+
+    sendingLockRef.current = true;
 
     let finalPayloadText = messageText;
 
@@ -604,8 +668,12 @@ function Chat({ user, onBack }) {
       finalPayloadText = `${header}${messageText.slice(0, maxBodyLength)}`;
     }
 
-    // Clear composer & stop typing bubble immediately on send
+    // Clear composer, reset textarea height immediately & stop typing bubble on send
     setMessage("");
+    if (textareaRef.current) {
+      textareaRef.current.value = "";
+    }
+    resetTextareaHeight();
     setReplyingTo(null);
     setShowComposerEmojis(false);
     stopTypingBroadcast();
@@ -622,9 +690,10 @@ function Chat({ user, onBack }) {
       });
     } catch (err) {
       console.error("Message sending error:", err);
-      setMessage(messageText);
+      setMessage((prev) => (prev ? prev : rawMessage));
       setError("Message could not be sent. Please try again.");
     } finally {
+      sendingLockRef.current = false;
       setSending(false);
     }
   }
